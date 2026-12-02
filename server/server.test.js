@@ -1,8 +1,8 @@
-import http from "node:http";
+import http, { ServerResponse } from "node:http";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { io } from "socket.io-client";
-import { start } from "./index.js";
+import { createGameServer, start } from "./index.js";
 
 function connect(port, path) {
   const socket = io(`http://127.0.0.1:${port}`, {
@@ -191,6 +191,52 @@ function hostProxy(targetPort) {
     });
   });
 }
+
+function hostDeliversUpgradeAsRequest(app) {
+  const front = http.createServer((req, res) => {
+    req.url = req.url.replace(/^\/api\/socket/, "") || "/";
+    app.emit("request", req, res);
+  });
+  front.on("upgrade", (req, socket) => {
+    req.url = req.url.replace(/^\/api\/socket/, "") || "/";
+    const res = new ServerResponse(req);
+    res.assignSocket(socket);
+    app.emit("request", req, res);
+  });
+  return new Promise((resolve) => {
+    front.listen(0, "127.0.0.1", () => {
+      const address = front.address();
+      resolve({
+        port: typeof address === "object" && address ? address.port : 0,
+        close: () => new Promise((done) => front.close(done)),
+      });
+    });
+  });
+}
+
+test("two players stay connected when the host delivers the upgrade as a request", async () => {
+  const { server, sockets } = createGameServer();
+  const front = await hostDeliversUpgradeAsRequest(server);
+  const alice = await connect(front.port, "/api/socket/socket.io");
+  const bob = await connect(front.port, "/api/socket/socket.io");
+  try {
+    const created = await ack(alice, "room:create", { name: "Alice" });
+    assert.equal(created.ok, true);
+    const joined = nextView(alice, (view) => view.players.length === 2);
+    assert.equal((await ack(bob, "room:join", { name: "Bob", code: created.code })).ok, true);
+    const view = await joined;
+    assert.equal(view.code, created.code);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(alice.connected, true);
+    assert.equal(bob.connected, true);
+    assert.equal(view.players.map((player) => player.name).join(","), "Alice,Bob");
+  } finally {
+    alice.close();
+    bob.close();
+    await front.close();
+    await Promise.all(sockets.map((io) => io.close()));
+  }
+});
 
 test("the hosted websocket still opens after the function prefix is stripped", async () => {
   const running = await start({ port: 0, host: "127.0.0.1" });
