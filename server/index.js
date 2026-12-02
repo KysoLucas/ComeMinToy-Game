@@ -1,5 +1,5 @@
 import { createReadStream, existsSync, statSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Server } from "socket.io";
@@ -94,6 +94,23 @@ function serve(req, res, webRoot) {
   res.writeHead(404).end();
 }
 
+// The published host strips /api/socket and delivers the websocket handshake as
+// a normal request. Engine.io then rejects transport=websocket (upgrade flag is
+// false) with HTTP 400 {"code":3,"message":"Bad request"}, and the client
+// retries forever. A real Node upgrade still arrives on the upgrade listener.
+function acceptPlainUpgrade(io) {
+  const engine = io.engine;
+  const original = engine.handleRequest.bind(engine);
+  engine.handleRequest = (req, res) => {
+    const offered = String(req.headers.upgrade || "").toLowerCase() === "websocket";
+    if (offered && req.socket && res instanceof ServerResponse) {
+      engine.handleUpgrade(req, req.socket, Buffer.alloc(0));
+      return;
+    }
+    original(req, res);
+  };
+}
+
 function wire(io, book) {
   io.on("connection", (socket) => {
     const finish = (ack, result, okBody) => {
@@ -155,6 +172,8 @@ export function createGameServer({ webRoot = defaultWebRoot } = {}) {
   const io = new Server(server, { transports: ["websocket"] });
   const hosted = new Server(server, { path: "/api/socket/socket.io", transports: ["websocket"] });
   sockets.push(io, hosted);
+  acceptPlainUpgrade(io);
+  acceptPlainUpgrade(hosted);
   wire(io, book);
   wire(hosted, book);
 
